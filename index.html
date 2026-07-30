@@ -1,0 +1,484 @@
+import { useState, useEffect } from "react";
+
+const CATEGORIES = [
+  { key: "restaurant", label: "Restaurantes", osm: '"amenity"="restaurant"' },
+  { key: "cafe", label: "Cafés", osm: '"amenity"="cafe"' },
+  { key: "office", label: "Escritórios", osm: '"office"' },
+  { key: "car_repair", label: "Oficinas", osm: '"shop"="car_repair"' },
+  { key: "hairdresser", label: "Cabeleireiros / Estética", osm: '"shop"="hairdresser"' },
+  { key: "supermarket", label: "Supermercados / Mercearias", osm: '"shop"~"supermarket|convenience"' },
+  { key: "hotel", label: "Alojamento", osm: '"tourism"~"hotel|guest_house"' },
+  { key: "pharmacy", label: "Farmácias", osm: '"amenity"="pharmacy"' },
+];
+
+const STATUS_OPTIONS = [
+  { key: "unknown", label: "Por confirmar", color: "#6B7075" },
+  { key: "has_contract", label: "Já tem contrato", color: "#FF6B6B" },
+  { key: "open", label: "Aberto a proposta", color: "#00D9A3" },
+  { key: "closed_or_wrong", label: "Fechado / dados errados", color: "#4A4E54" },
+];
+
+function ellipsize(s, n) {
+  if (!s) return "";
+  return s.length > n ? s.slice(0, n) + "…" : s;
+}
+
+export default function SDLeadFinder() {
+  const [location, setLocation] = useState("");
+  const [category, setCategory] = useState("restaurant");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
+  const [leads, setLeads] = useState([]);
+  const [enrichments, setEnrichments] = useState({});
+  const [openForm, setOpenForm] = useState(null);
+  const [formState, setFormState] = useState({ status: "unknown", decisor: "", notas: "" });
+  const [saving, setSaving] = useState(false);
+
+  const loadEnrichment = async (id) => {
+    try {
+      const res = await window.storage.get(`lead:${id}`, true);
+      if (res) {
+        setEnrichments((prev) => ({ ...prev, [id]: JSON.parse(res.value) }));
+      }
+    } catch {
+      // no enrichment yet, fine
+    }
+  };
+
+  const handleSearch = async () => {
+    if (!location.trim()) {
+      setError("Escreve uma zona (ex: Vila Nova de Gaia, Porto).");
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    setLeads([]);
+    try {
+      // 1. Geocode the location with Nominatim
+      const geoRes = await fetch(
+        `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(
+          location + ", Portugal"
+        )}&format=json&limit=1`,
+        { headers: { Accept: "application/json" } }
+      );
+      const geoData = await geoRes.json();
+      if (!geoData || geoData.length === 0) {
+        setError("Não encontrei essa zona. Tenta ser mais específico (ex: 'Matosinhos, Porto').");
+        setLoading(false);
+        return;
+      }
+      const { lat, lon } = geoData[0];
+
+      // 2. Query Overpass for the chosen category within ~1.5km
+      const catDef = CATEGORIES.find((c) => c.key === category);
+      const radius = 1500;
+      const query = `
+        [out:json][timeout:25];
+        (
+          node[${catDef.osm}](around:${radius},${lat},${lon});
+          way[${catDef.osm}](around:${radius},${lat},${lon});
+        );
+        out center 40;
+      `;
+      const overRes = await fetch("https://overpass-api.de/api/interpreter", {
+        method: "POST",
+        body: query,
+      });
+      const overData = await overRes.json();
+
+      const parsed = (overData.elements || [])
+        .map((el) => {
+          const tags = el.tags || {};
+          const name = tags.name;
+          if (!name) return null;
+          const addrParts = [tags["addr:street"], tags["addr:housenumber"], tags["addr:city"]]
+            .filter(Boolean)
+            .join(", ");
+          return {
+            id: `${el.type}/${el.id}`,
+            name,
+            address: addrParts || null,
+            phone: tags.phone || tags["contact:phone"] || null,
+            website: tags.website || tags["contact:website"] || null,
+            lat: el.lat || el.center?.lat,
+            lon: el.lon || el.center?.lon,
+          };
+        })
+        .filter(Boolean);
+
+      // de-dupe by name
+      const seen = new Set();
+      const unique = parsed.filter((l) => {
+        if (seen.has(l.name)) return false;
+        seen.add(l.name);
+        return true;
+      });
+
+      setLeads(unique);
+      unique.forEach((l) => loadEnrichment(l.id));
+    } catch (e) {
+      setError("Falha na pesquisa — tenta novamente daqui a pouco.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const openEnrich = (lead) => {
+    const existing = enrichments[lead.id];
+    setFormState(
+      existing
+        ? { status: existing.status, decisor: existing.decisor || "", notas: existing.notas || "" }
+        : { status: "unknown", decisor: "", notas: "" }
+    );
+    setOpenForm(lead.id);
+  };
+
+  const saveEnrichment = async (lead) => {
+    setSaving(true);
+    try {
+      const payload = {
+        status: formState.status,
+        decisor: formState.decisor,
+        notas: formState.notas,
+        updatedAt: new Date().toISOString(),
+      };
+      await window.storage.set(`lead:${lead.id}`, JSON.stringify(payload), true);
+      setEnrichments((prev) => ({ ...prev, [lead.id]: payload }));
+      setOpenForm(null);
+    } catch {
+      setError("Não consegui guardar. Tenta outra vez.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const catLabel = CATEGORIES.find((c) => c.key === category)?.label;
+
+  return (
+    <div
+      style={{
+        minHeight: "100vh",
+        background: "#0B0D0F",
+        color: "#F2F3F5",
+        fontFamily: "'Inter', -apple-system, sans-serif",
+      }}
+    >
+      <style>{`
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap');
+        * { box-sizing: border-box; }
+        input::placeholder { color: #5A5F66; }
+        select { -webkit-appearance: none; appearance: none; }
+        .card { animation: rise 0.3s ease backwards; }
+        @keyframes rise { from { opacity: 0; transform: translateY(6px);} to { opacity: 1; transform: translateY(0);} }
+        .btn { transition: all 0.15s ease; }
+        .btn:active { transform: scale(0.98); }
+        .chip { transition: all 0.15s ease; }
+      `}</style>
+
+      <div style={{ maxWidth: 760, margin: "0 auto", padding: "44px 22px 90px" }}>
+        <div
+          style={{
+            fontFamily: "'JetBrains Mono', monospace",
+            fontSize: 12,
+            letterSpacing: "0.12em",
+            color: "#6B7075",
+            textTransform: "uppercase",
+            marginBottom: 10,
+          }}
+        >
+          SD Dialer · Descoberta de leads
+        </div>
+        <h1
+          style={{
+            fontSize: 30,
+            fontWeight: 800,
+            lineHeight: 1.15,
+            margin: "0 0 28px",
+            letterSpacing: "-0.02em",
+          }}
+        >
+          Pesquisa leads na zona.<br />
+          <span style={{ color: "#00D9A3" }}>A equipa vai enriquecendo os dados.</span>
+        </h1>
+
+        {/* Search bar */}
+        <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+          <input
+            value={location}
+            onChange={(e) => setLocation(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && handleSearch()}
+            placeholder="Zona — ex: Vila Nova de Gaia"
+            style={{
+              flex: "1 1 220px",
+              background: "#141618",
+              border: "1.5px solid #1E2126",
+              borderRadius: 10,
+              padding: "13px 14px",
+              fontSize: 14,
+              color: "#F2F3F5",
+              outline: "none",
+            }}
+          />
+          <select
+            value={category}
+            onChange={(e) => setCategory(e.target.value)}
+            style={{
+              background: "#141618",
+              border: "1.5px solid #1E2126",
+              borderRadius: 10,
+              padding: "13px 14px",
+              fontSize: 14,
+              color: "#F2F3F5",
+              outline: "none",
+              minWidth: 180,
+            }}
+          >
+            {CATEGORIES.map((c) => (
+              <option key={c.key} value={c.key}>
+                {c.label}
+              </option>
+            ))}
+          </select>
+          <button
+            className="btn"
+            onClick={handleSearch}
+            disabled={loading}
+            style={{
+              padding: "13px 22px",
+              borderRadius: 10,
+              border: "none",
+              background: loading ? "#2A2D31" : "#00D9A3",
+              color: loading ? "#8A8F96" : "#0B0D0F",
+              fontWeight: 700,
+              fontSize: 14,
+              cursor: loading ? "default" : "pointer",
+            }}
+          >
+            {loading ? "A pesquisar…" : "Pesquisar"}
+          </button>
+        </div>
+
+        {error && (
+          <div
+            style={{
+              marginTop: 14,
+              padding: "12px 16px",
+              borderRadius: 10,
+              background: "#2A1416",
+              border: "1px solid #4A2226",
+              color: "#FF8A8A",
+              fontSize: 13,
+            }}
+          >
+            {error}
+          </div>
+        )}
+
+        {leads.length > 0 && (
+          <div
+            style={{
+              marginTop: 26,
+              marginBottom: 14,
+              fontFamily: "'JetBrains Mono', monospace",
+              fontSize: 12,
+              letterSpacing: "0.08em",
+              color: "#6B7075",
+              textTransform: "uppercase",
+            }}
+          >
+            {leads.length} {catLabel?.toLowerCase()} encontrados perto de "{location}"
+          </div>
+        )}
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+          {leads.map((lead, idx) => {
+            const enr = enrichments[lead.id];
+            const statusDef = STATUS_OPTIONS.find((s) => s.key === (enr?.status || "unknown"));
+            const isOpen = openForm === lead.id;
+            return (
+              <div
+                key={lead.id}
+                className="card"
+                style={{
+                  animationDelay: `${idx * 40}ms`,
+                  background: "#141618",
+                  border: "1.5px solid #1E2126",
+                  borderRadius: 14,
+                  padding: 18,
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "flex-start" }}>
+                  <div style={{ flex: 1 }}>
+                    <div style={{ fontWeight: 700, fontSize: 15 }}>{lead.name}</div>
+                    {lead.address && (
+                      <div style={{ fontSize: 12.5, color: "#8A8F96", marginTop: 3 }}>{lead.address}</div>
+                    )}
+                    <div style={{ display: "flex", gap: 12, marginTop: 8, flexWrap: "wrap" }}>
+                      {lead.phone && (
+                        <span style={{ fontSize: 12.5, color: "#B8BBC0" }}>📞 {lead.phone}</span>
+                      )}
+                      {lead.website && (
+                        <span style={{ fontSize: 12.5, color: "#B8BBC0" }}>
+                          🔗 {ellipsize(lead.website.replace(/^https?:\/\//, ""), 30)}
+                        </span>
+                      )}
+                      {!lead.phone && !lead.website && (
+                        <span style={{ fontSize: 12.5, color: "#5A5F66" }}>Sem contacto público — pesquisar no local</span>
+                      )}
+                    </div>
+                  </div>
+                  <span
+                    className="chip"
+                    style={{
+                      fontSize: 11,
+                      fontWeight: 600,
+                      padding: "5px 10px",
+                      borderRadius: 20,
+                      background: `${statusDef.color}1E`,
+                      color: statusDef.color,
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {statusDef.label}
+                  </span>
+                </div>
+
+                {enr && (enr.decisor || enr.notas) && (
+                  <div
+                    style={{
+                      marginTop: 12,
+                      padding: "10px 12px",
+                      background: "#0B0D0F",
+                      border: "1px solid #1E2126",
+                      borderRadius: 8,
+                      fontSize: 12.5,
+                      color: "#9BA0A6",
+                      lineHeight: 1.5,
+                    }}
+                  >
+                    {enr.decisor && <div>👤 Decisor: {enr.decisor}</div>}
+                    {enr.notas && <div style={{ marginTop: enr.decisor ? 4 : 0 }}>📝 {enr.notas}</div>}
+                  </div>
+                )}
+
+                {!isOpen ? (
+                  <button
+                    className="btn"
+                    onClick={() => openEnrich(lead)}
+                    style={{
+                      marginTop: 12,
+                      padding: "8px 14px",
+                      borderRadius: 8,
+                      border: "1px solid #2A2D31",
+                      background: "transparent",
+                      color: "#B8BBC0",
+                      fontSize: 12.5,
+                      fontWeight: 600,
+                      cursor: "pointer",
+                    }}
+                  >
+                    {enr ? "Atualizar informação" : "Registar informação"}
+                  </button>
+                ) : (
+                  <div style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 10 }}>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {STATUS_OPTIONS.map((s) => (
+                        <button
+                          key={s.key}
+                          className="chip"
+                          onClick={() => setFormState((f) => ({ ...f, status: s.key }))}
+                          style={{
+                            fontSize: 11.5,
+                            fontWeight: 600,
+                            padding: "6px 11px",
+                            borderRadius: 20,
+                            cursor: "pointer",
+                            border: formState.status === s.key ? `1.5px solid ${s.color}` : "1.5px solid #1E2126",
+                            background: formState.status === s.key ? `${s.color}1E` : "transparent",
+                            color: formState.status === s.key ? s.color : "#8A8F96",
+                          }}
+                        >
+                          {s.label}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      value={formState.decisor}
+                      onChange={(e) => setFormState((f) => ({ ...f, decisor: e.target.value }))}
+                      placeholder="Decisor (nome, se souberes)"
+                      style={{
+                        background: "#0B0D0F",
+                        border: "1px solid #1E2126",
+                        borderRadius: 8,
+                        padding: "10px 12px",
+                        fontSize: 13,
+                        color: "#F2F3F5",
+                        outline: "none",
+                      }}
+                    />
+                    <textarea
+                      value={formState.notas}
+                      onChange={(e) => setFormState((f) => ({ ...f, notas: e.target.value }))}
+                      placeholder="Notas — ex: operador atual, melhor hora para ligar, etc."
+                      rows={2}
+                      style={{
+                        background: "#0B0D0F",
+                        border: "1px solid #1E2126",
+                        borderRadius: 8,
+                        padding: "10px 12px",
+                        fontSize: 13,
+                        color: "#F2F3F5",
+                        outline: "none",
+                        resize: "vertical",
+                      }}
+                    />
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <button
+                        className="btn"
+                        onClick={() => saveEnrichment(lead)}
+                        disabled={saving}
+                        style={{
+                          padding: "9px 16px",
+                          borderRadius: 8,
+                          border: "none",
+                          background: "#00D9A3",
+                          color: "#0B0D0F",
+                          fontWeight: 700,
+                          fontSize: 12.5,
+                          cursor: saving ? "default" : "pointer",
+                        }}
+                      >
+                        {saving ? "A guardar…" : "Guardar"}
+                      </button>
+                      <button
+                        className="btn"
+                        onClick={() => setOpenForm(null)}
+                        style={{
+                          padding: "9px 16px",
+                          borderRadius: 8,
+                          border: "1px solid #2A2D31",
+                          background: "transparent",
+                          color: "#8A8F96",
+                          fontSize: 12.5,
+                          cursor: "pointer",
+                        }}
+                      >
+                        Cancelar
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {!loading && leads.length === 0 && !error && (
+          <div style={{ marginTop: 50, textAlign: "center", color: "#5A5F66", fontSize: 13.5 }}>
+            Escreve uma zona e escolhe um tipo de negócio para começar.
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
